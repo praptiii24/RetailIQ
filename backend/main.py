@@ -1,4 +1,6 @@
-from fastapi import FastAPI,HTTPException
+from fastapi import FastAPI,HTTPException, Request
+from fastapi.responses import JSONResponse
+from scripts.build_geography import normalize
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from fastapi.middleware.cors import CORSMiddleware
@@ -372,6 +374,53 @@ def get_customer_insights():
         }
         for row in result
     ]
+
+
+# City representatives are derived from matching Olist ZIP, city and state rows.
+# The schema has no geolocation table. See scripts/build_geography.py.
+CITY_COORDINATES = json.loads(
+    (Path(__file__).resolve().parent / "city_coordinates.json").read_text(encoding="utf-8")
+)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error_handler(request: Request, error: SQLAlchemyError):
+    return JSONResponse(status_code=503, content={"detail": "Analytics database is unavailable."})
+
+
+@app.get("/analytics/geographic")
+def get_geographic_analytics():
+    query = text("""
+        SELECT c.customer_city AS city, c.customer_state AS state,
+               COUNT(DISTINCT c.customer_unique_id) AS total_customers,
+               COUNT(DISTINCT o.order_id) AS total_orders,
+               ROUND(COALESCE(SUM(oi.price), 0), 2) AS total_sales
+        FROM customers c
+        JOIN orders o ON o.customer_id = c.customer_id
+        JOIN order_items oi ON oi.order_id = o.order_id
+        GROUP BY c.customer_city, c.customer_state
+        ORDER BY total_sales DESC
+    """)
+    with engine.connect() as connection:
+        rows = connection.execute(query).mappings().all()
+    locations = []
+    unlocated = {"cities": 0, "orders": 0, "sales": 0}
+    for row in rows:
+        key = f"{normalize(row['city'])}|{(row['state'] or '').strip().upper()}"
+        coordinates = CITY_COORDINATES.get(key)
+        if coordinates is None:
+            unlocated["cities"] += 1
+            unlocated["orders"] += row["total_orders"]
+            unlocated["sales"] += float(row["total_sales"])
+            continue
+        locations.append({
+            "city": row["city"], "state": row["state"],
+            "latitude": coordinates[0], "longitude": coordinates[1],
+            "total_customers": row["total_customers"],
+            "total_orders": row["total_orders"],
+            "total_sales": float(row["total_sales"]),
+        })
+    return {"locations": locations, "unlocated": unlocated}
 
 
 @app.post("/analyst/ask")
